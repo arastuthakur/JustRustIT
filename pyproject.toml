@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "just-rust-it"
-version = "1.0.0"
+version = "1.0.1"
 description = "Offline, AI-agent-compatible whole-program analysis and Rust migration engine"
 readme = "README.md"
 requires-python = ">=3.11"

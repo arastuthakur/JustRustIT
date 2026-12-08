@@ -207,6 +207,52 @@ def register_adapter():
             self.assertTrue(any("unclosed" in e for e in res.errors))
             self.assertTrue(any("SAFETY:" in w for w in res.warnings))
 
+    def test_five_language_cargo_check_and_test_compilation(self) -> None:
+        from just_rust_it.config import MigrationConfig
+        from just_rust_it.pipeline import MigrationPipeline
+        from just_rust_it.validator import find_rust_tool
+
+        if find_rust_tool("cargo") is None:
+            self.skipTest("cargo not installed")
+
+        fixtures = {
+            "py_proj": {
+                "core/math_ops.py": "SCALE: int = 2\n\ndef add_scaled(a: int, b: int) -> int:\n    return (a + b) * SCALE\n",
+                "app.py": "from core.math_ops import add_scaled\n\ndef main() -> None:\n    res: int = add_scaled(3, 4)\n    print(res)\n",
+            },
+            "c_proj": {
+                "include/vec2.h": "#ifndef VEC2_H\n#define VEC2_H\ntypedef struct Vec2 { double x; double y; } Vec2;\ndouble vec2_dot(Vec2 a, Vec2 b);\n#endif\n",
+                "src/vec2.c": '#include "vec2.h"\ndouble vec2_dot(Vec2 a, Vec2 b) { return a.x * b.x + a.y * b.y; }\n',
+                "src/main.c": '#include "vec2.h"\nint main(void) { return 0; }\n',
+            },
+            "cpp_proj": {
+                "engine/particle.hpp": "#pragma once\n#include <string>\nnamespace engine {\nclass Particle {\npublic:\n    std::string label;\n    double mass;\n    Particle(std::string l, double m) { label = l; }\n};\n}\n",
+                "main.cpp": '#include "engine/particle.hpp"\nint main() { return 0; }\n',
+            },
+            "java_proj": {
+                "com/example/Greeter.java": "package com.example;\npublic interface Greeter { String greet(String name); }\n",
+                "com/example/App.java": "package com.example;\npublic class App implements Greeter {\n    private String prefix;\n    public App(String prefix) { this.prefix = prefix; }\n    public String greet(String name) { return prefix + name; }\n    public static void main(String[] args) {}\n}\n",
+            },
+            "go_proj": {
+                "pkg/calc.go": "package pkg\nconst Factor = 3\ntype Pair struct { A int; B int }\nfunc Add(a int, b int) int { return a + b }\n",
+                "main.go": "package main\nfunc main() {}\n",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name, files in fixtures.items():
+                src = base / name
+                out = base / f"{name}_out"
+                for rel, body in files.items():
+                    fp = src / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(body, encoding="utf-8")
+                res = MigrationPipeline(MigrationConfig(source_dir=src, output_dir=out, quiet=True)).run_all()
+                self.assertIsNotNone(res.validation)
+                self.assertTrue(res.validation.cargo_check_passed, f"{name} cargo check failed: {res.validation.cargo_check_output}")
+                self.assertTrue(res.validation.cargo_test_passed, f"{name} cargo test failed: {res.validation.cargo_test_output}")
+                self.assertTrue(res.validation.static_checks_passed, f"{name} static checks failed: {res.validation.errors}")
+
 
 if __name__ == "__main__":
     unittest.main()

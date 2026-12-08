@@ -193,12 +193,25 @@ class GoAdapter(BaseLanguageAdapter):
     ) -> None:
         fields: list[FieldSpec] = []
         vis = "public" if name[0].isupper() else "private"
-        # Group tokens by line
-        by_line: dict[int, list[Token]] = {}
+        # Group tokens by line and split on semicolons within a line
+        statements: list[list[Token]] = []
+        cur_stmt: list[Token] = []
+        cur_line: int | None = None
         for t in body_tokens:
-            by_line.setdefault(t.line, []).append(t)
-        for ln in sorted(by_line.keys()):
-            ltoks = by_line[ln]
+            if t.value == ";":
+                if cur_stmt:
+                    statements.append(cur_stmt)
+                    cur_stmt = []
+                continue
+            if cur_line is not None and t.line != cur_line and cur_stmt:
+                statements.append(cur_stmt)
+                cur_stmt = []
+            cur_line = t.line
+            cur_stmt.append(t)
+        if cur_stmt:
+            statements.append(cur_stmt)
+
+        for ltoks in statements:
             if kind == "struct" and len(ltoks) >= 2:
                 fname = ltoks[0].value
                 ftype = join_tokens(ltoks[1:])
@@ -209,6 +222,7 @@ class GoAdapter(BaseLanguageAdapter):
                 ))
             elif kind == "interface" and ltoks and ltoks[0].kind == "IDENT":
                 mname = ltoks[0].value
+                ln = ltoks[0].line
                 parsed.symbols.append(SymbolRecord(
                     symbol_id=f"{rel_path}::{name}.{mname}#method",
                     name=mname,

@@ -17,14 +17,115 @@ from just_rust_it.models import ValidationResult
 
 logger = logging.getLogger("just_rust_it")
 
+_MSVC_ENV_CACHE: dict[str, str] | None = None
+
+
+def _get_cargo_env() -> dict[str, str]:
+    """On Windows, enrich environment with MSVC link.exe / SDK LIB paths if needed."""
+    global _MSVC_ENV_CACHE
+    if os.name != "nt" or shutil.which("link"):
+        return dict(os.environ)
+    if _MSVC_ENV_CACHE is not None:
+        return dict(_MSVC_ENV_CACHE)
+
+    env = dict(os.environ)
+    vcvars_candidates: list[Path] = []
+
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if vswhere.is_file():
+        try:
+            vs_out = subprocess.run(
+                [
+                    str(vswhere),
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            vs_path = vs_out.stdout.strip().splitlines()[0] if vs_out.stdout.strip() else ""
+            if vs_path:
+                vcvars_candidates.append(Path(vs_path) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat")
+        except Exception as exc:
+            logger.debug("vswhere query skipped: %s", exc)
+
+    # Direct filesystem scan fallback for VS 2019/2022/18+
+    for pf in (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+    ):
+        vs_root = pf / "Microsoft Visual Studio"
+        if vs_root.is_dir():
+            for match in sorted(vs_root.glob("*/*/VC/Auxiliary/Build/vcvars64.bat"), reverse=True):
+                vcvars_candidates.append(match)
+
+    for vcvars in vcvars_candidates:
+        if vcvars.is_file():
+            try:
+                probe = subprocess.run(
+                    ["cmd", "/c", f'call "{vcvars}" >nul 2>&1 && set'],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if probe.returncode == 0:
+                    parsed_env: dict[str, str] = {}
+                    for line in probe.stdout.splitlines():
+                        if "=" in line:
+                            k, v = line.split("=", 1)
+                            parsed_env[k] = v
+                    if parsed_env.get("LIB") and shutil.which("link", path=parsed_env.get("PATH", "")):
+                        _MSVC_ENV_CACHE = parsed_env
+                        return dict(parsed_env)
+            except Exception:
+                pass
+
+    # Pure filesystem fallback for MSVC link.exe and Windows Kits libs
+    for pf in (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+    ):
+        vs_root = pf / "Microsoft Visual Studio"
+        if not vs_root.is_dir():
+            continue
+        link_bins = sorted(vs_root.glob("*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe"), reverse=True)
+        msvc_libs = sorted(vs_root.glob("*/*/VC/Tools/MSVC/*/lib/x64"), reverse=True)
+        if link_bins and msvc_libs:
+            env["PATH"] = f"{link_bins[0].parent};{env.get('PATH', '')}"
+            lib_dirs = [str(msvc_libs[0])]
+            kits_root = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "Lib"
+            if kits_root.is_dir():
+                sdk_vers = sorted([p for p in kits_root.iterdir() if p.is_dir()], reverse=True)
+                for ver_dir in sdk_vers:
+                    ucrt = ver_dir / "ucrt" / "x64"
+                    um = ver_dir / "um" / "x64"
+                    if ucrt.is_dir() and um.is_dir():
+                        lib_dirs.extend([str(ucrt), str(um)])
+                        break
+            existing_lib = env.get("LIB", "")
+            env["LIB"] = ";".join(lib_dirs + ([existing_lib] if existing_lib else []))
+            break
+
+    _MSVC_ENV_CACHE = env
+    return dict(env)
+
 
 def find_rust_tool(name: str) -> str | None:
     found = shutil.which(name)
     if found:
         return found
-    cargo_bin = Path.home() / ".cargo" / "bin" / (f"{name}.exe" if os.name == "nt" else name)
-    if cargo_bin.is_file():
-        return str(cargo_bin)
+    for candidate in (
+        Path.home() / ".cargo" / "bin" / (f"{name}.exe" if os.name == "nt" else name),
+        Path.home() / "scoop" / "shims" / (f"{name}.exe" if os.name == "nt" else name),
+    ):
+        if candidate.is_file():
+            return str(candidate)
     return None
 
 
@@ -153,10 +254,12 @@ class MigrationValidator:
         cargo_test_output = ""
 
         if cargo_exe:
+            cargo_env = _get_cargo_env()
             try:
                 chk = subprocess.run(
                     [cargo_exe, "check", "--offline"],
                     cwd=str(rust_root),
+                    env=cargo_env,
                     capture_output=True,
                     text=True,
                     timeout=180,
@@ -175,6 +278,7 @@ class MigrationValidator:
                     tst = subprocess.run(
                         [cargo_exe, "test", "--offline"],
                         cwd=str(rust_root),
+                        env=cargo_env,
                         capture_output=True,
                         text=True,
                         timeout=180,
