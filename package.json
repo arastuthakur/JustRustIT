@@ -26,7 +26,7 @@
     "cli"
   ],
   "bin": {
-    "just-rust-it": "./bin/just-rust-it.js"
+    "just-rust-it": "bin/just-rust-it.js"
   },
   "engines": {
     "node": ">=18.0.0"
