@@ -1,0 +1,44 @@
+{
+  "name": "just-rust-it",
+  "version": "1.0.0",
+  "description": "Offline, AI-agent-compatible whole-program analysis and Rust migration engine",
+  "author": {
+    "name": "Arastu Thakur",
+    "email": "arustuthakur@gmail.com"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arastuthakur/JustRustIT.git"
+  },
+  "homepage": "https://github.com/arastuthakur/JustRustIT#readme",
+  "bugs": {
+    "url": "https://github.com/arastuthakur/JustRustIT/issues"
+  },
+  "keywords": [
+    "rust",
+    "migration",
+    "transpiler",
+    "static-analysis",
+    "ast",
+    "offline",
+    "ai-agent",
+    "cli"
+  ],
+  "bin": {
+    "just-rust-it": "./bin/just-rust-it.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "bin/",
+    "src/**/*.py",
+    "docs/*.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node bin/just-rust-it.js --version"
+  }
+}

@@ -1,0 +1,212 @@
+"""End-to-end integration tests for CLI, full pipeline, plugins, determinism, and GUI."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from just_rust_it.cli import main as cli_main
+from just_rust_it.gui import render_dashboard_html
+from just_rust_it.io_utils import compute_sha256_file, read_json
+from just_rust_it.validator import MigrationValidator
+
+
+class TestPipelineEndToEnd(unittest.TestCase):
+    def _create_sample_python_project(self, root: Path) -> dict[str, str]:
+        (root / "core").mkdir(parents=True)
+        files = {
+            "core/__init__.py": 'from .math_ops import add_numbers\n',
+            "core/math_ops.py": (
+                "SCALE: int = 2\n\n"
+                "def add_numbers(a: int, b: int) -> int:\n"
+                "    return (a + b) * SCALE\n"
+            ),
+            "app.py": (
+                "from core.math_ops import add_numbers\n\n"
+                "def main() -> int:\n"
+                "    res: int = add_numbers(3, 4)\n"
+                "    return res\n"
+            ),
+            "requirements.txt": "requests>=2.31.0\n",
+        }
+        hashes: dict[str, str] = {}
+        for rel, content in files.items():
+            fp = root / rel
+            fp.write_text(content, encoding="utf-8")
+            hashes[rel] = compute_sha256_file(fp)
+        return hashes
+
+    def test_full_cli_pipeline_outputs_and_immutability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "sample_proj"
+            out1 = Path(tmp) / "out1"
+            out2 = Path(tmp) / "out2"
+            orig_hashes = self._create_sample_python_project(src)
+
+            rc = cli_main([
+                "all", str(src),
+                "--output", str(out1),
+                "--offline",
+                "--preserve-names",
+                "--preserve-structure",
+                "--generate-agent-instructions",
+                "--validate",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+
+            # Verify original source tree is 100% unmodified
+            for rel, expected_sha in orig_hashes.items():
+                self.assertEqual(compute_sha256_file(src / rel), expected_sha)
+
+            # Verify every required output file in Section 3 exists
+            expected_files = [
+                "original_project/project_snapshot.json",
+                "analysis/project_overview.md",
+                "analysis/file_inventory.json",
+                "analysis/symbol_index.json",
+                "analysis/function_call_graph.json",
+                "analysis/dependency_graph.json",
+                "analysis/module_map.json",
+                "analysis/entry_points.json",
+                "analysis/migration_risks.md",
+                "migration/migration_plan.md",
+                "migration/migration_manifest.json",
+                "migration/symbol_mapping.json",
+                "migration/file_mapping.json",
+                "migration/dependency_mapping.json",
+                "migration/migration_rules.md",
+                "migration/unresolved_items.json",
+                "rust_project/Cargo.toml",
+                "rust_project/src/lib.rs",
+                "rust_project/src/main.rs",
+                "rust_project/src/core/mod.rs",
+                "rust_project/src/core/math_ops.rs",
+                "rust_project/src/app.rs",
+                "agent_instructions/AGENTS.md",
+                "agent_instructions/CLAUDE.md",
+                "agent_instructions/GEMINI.md",
+                "agent_instructions/COPILOT_INSTRUCTIONS.md",
+                "agent_instructions/CODEX_INSTRUCTIONS.md",
+                "agent_instructions/ANTIGRAVITY_INSTRUCTIONS.md",
+                "validation/behavior_equivalence.md",
+                "validation/test_mapping.json",
+                "validation/compilation_report.md",
+                "validation/migration_coverage.json",
+                "README.md",
+            ]
+            for rel in expected_files:
+                self.assertTrue((out1 / rel).exists(), f"Missing output artifact: {rel}")
+
+            # Verify dependency order: core/math_ops.py comes before app.py
+            manifest = read_json(out1 / "migration" / "migration_manifest.json")
+            order = [f["source_path"] for f in manifest["files"]]
+            self.assertLess(order.index("core/math_ops.py"), order.index("app.py"))
+
+            # Verify AGENTS.md contains core rules and references
+            agents_txt = (out1 / "agent_instructions" / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("Preserve all original filenames and directory structures", agents_txt)
+            self.assertIn("Never claim successful migration without validation evidence", agents_txt)
+
+            # Verify tool-specific instruction defers to AGENTS.md
+            claude_txt = (out1 / "agent_instructions" / "CLAUDE.md").read_text(encoding="utf-8")
+            self.assertIn("AGENTS.md", claude_txt)
+
+            # Verify determinism across identical runs
+            rc2 = cli_main(["all", str(src), "--output", str(out2), "--quiet"])
+            self.assertEqual(rc2, 0)
+            snap1 = read_json(out1 / "original_project" / "project_snapshot.json")
+            snap2 = read_json(out2 / "original_project" / "project_snapshot.json")
+            self.assertEqual(snap1["snapshot_sha256"], snap2["snapshot_sha256"])
+
+            # Verify status and GUI HTML rendering
+            self.assertEqual(cli_main(["status", str(out1)]), 0)
+            html_out = render_dashboard_html(out1)
+            self.assertIn("Just Rust It", html_out)
+            self.assertIn("core/math_ops.py", html_out)
+
+    def test_selective_agents_and_c_header_disambiguation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "c_proj"
+            out = Path(tmp) / "out"
+            src.mkdir()
+            (src / "calc.h").write_text("int add(int a, int b);\n", encoding="utf-8")
+            (src / "calc.c").write_text('#include "calc.h"\nint add(int a, int b) { return a + b; }\nint main(void) { return 0; }\n', encoding="utf-8")
+
+            rc = cli_main([
+                "all", str(src),
+                "--output", str(out),
+                "--agents", "claude,copilot",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "agent_instructions" / "AGENTS.md").exists())
+            self.assertTrue((out / "agent_instructions" / "CLAUDE.md").exists())
+            self.assertTrue((out / "agent_instructions" / "COPILOT_INSTRUCTIONS.md").exists())
+            self.assertFalse((out / "agent_instructions" / "GEMINI.md").exists())
+
+            fmap = read_json(out / "migration" / "file_mapping.json")
+            rust_paths = [f["rust_path"] for f in fmap]
+            # No duplicate Rust output path collision between calc.c and calc.h
+            self.assertEqual(len(rust_paths), len(set(rust_paths)))
+
+    def test_external_plugin_dir_loading_and_incremental_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "plugins"
+            plugin_dir.mkdir()
+            (plugin_dir / "ruby_stub.py").write_text(
+                """
+from just_rust_it.adapters.base import BaseLanguageAdapter, ModuleGenerationContext, TypeMappingContext
+from just_rust_it.models import GeneratedRustModule, ImportRecord, MappedType, ParsedFileAST, SourceFileRecord
+
+class RubyAdapter(BaseLanguageAdapter):
+    language_id = "ruby"
+    display_name = "Ruby"
+    file_extensions = (".rb",)
+    def parse_file(self, file_record: SourceFileRecord, content: str) -> ParsedFileAST:
+        return ParsedFileAST(file_record=file_record, module_name="ruby_mod")
+    def resolve_imports(self, parsed: ParsedFileAST, all_files: dict[str, SourceFileRecord]) -> list[ImportRecord]:
+        return []
+    def map_type(self, source_type: str, context: TypeMappingContext) -> MappedType:
+        return MappedType(rust_type="String")
+    def generate_rust_module(self, parsed: ParsedFileAST, ctx: ModuleGenerationContext) -> GeneratedRustModule:
+        return GeneratedRustModule(source_path=parsed.file_record.rel_path, rust_path=ctx.rust_path, module_path=ctx.module_path, rust_code="// ruby\\n")
+
+def register_adapter():
+    return RubyAdapter()
+""",
+                encoding="utf-8",
+            )
+            src = Path(tmp) / "rb_proj"
+            out = Path(tmp) / "out"
+            src.mkdir()
+            (src / "hello.rb").write_text("puts 'hi'\n", encoding="utf-8")
+
+            rc1 = cli_main(["all", str(src), "--output", str(out), "--plugin-dir", str(plugin_dir), "--quiet"])
+            self.assertEqual(rc1, 0)
+            snap = read_json(out / "original_project" / "project_snapshot.json")
+            self.assertIn("ruby", snap["languages"])
+
+            # Run again with --incremental
+            rc2 = cli_main(["analyze", str(src), "--output", str(out), "--plugin-dir", str(plugin_dir), "--incremental", "--quiet"])
+            self.assertEqual(rc2, 0)
+
+    def test_validator_detects_missing_mod_unbalanced_braces_and_unsafe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rust_proj = Path(tmp) / "rust_project"
+            (rust_proj / "src").mkdir(parents=True)
+            (rust_proj / "Cargo.toml").write_text('[package]\nname = "broken"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8")
+            (rust_proj / "src" / "lib.rs").write_text("pub mod missing_mod;\npub fn bad() { unsafe { let x = 1; }\n", encoding="utf-8")
+
+            res = MigrationValidator().validate(rust_proj)
+            self.assertEqual(res.honest_status, "failed")
+            self.assertFalse(res.static_checks_passed)
+            self.assertTrue(any("missing_mod" in e for e in res.errors))
+            self.assertTrue(any("unclosed" in e for e in res.errors))
+            self.assertTrue(any("SAFETY:" in w for w in res.warnings))
+
+
+if __name__ == "__main__":
+    unittest.main()

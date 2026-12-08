@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+dist/
+build/
+tests/
+migration_output/
+*.log.jsonl

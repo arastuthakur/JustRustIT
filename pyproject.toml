@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "just-rust-it"
+version = "1.0.0"
+description = "Offline, AI-agent-compatible whole-program analysis and Rust migration engine"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Arastu Thakur", email = "arustuthakur@gmail.com" }]
+maintainers = [{ name = "Arastu Thakur", email = "arustuthakur@gmail.com" }]
+keywords = [
+    "rust",
+    "migration",
+    "transpiler",
+    "static-analysis",
+    "ast",
+    "offline",
+    "ai-agent",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Code Generators",
+    "Topic :: Software Development :: Compilers",
+]
+dependencies = []
+
+[project.optional-dependencies]
+treesitter = [
+    "tree-sitter>=0.23.0",
+    "tree-sitter-c>=0.23.0",
+    "tree-sitter-cpp>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-java>=0.23.0",
+    "tree-sitter-go>=0.23.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "build>=1.2.0",
+    "twine>=5.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/arastuthakur/JustRustIT"
+Repository = "https://github.com/arastuthakur/JustRustIT"
+Documentation = "https://github.com/arastuthakur/JustRustIT/blob/main/docs/ARCHITECTURE.md"
+Issues = "https://github.com/arastuthakur/JustRustIT/issues"
+
+[project.scripts]
+just-rust-it = "just_rust_it.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
