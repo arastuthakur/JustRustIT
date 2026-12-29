@@ -737,7 +737,7 @@ class PythonAdapter(BaseLanguageAdapter):
                         lines_out.append(f"    {sig};")
                     lines_out.append("}")
                 else:
-                    lines_out.append("#[derive(Debug, Clone)]")
+                    lines_out.append("#[derive(Debug, Clone, Default)]")
                     lines_out.append(f"{vis}struct {r_name} {{")
                     for fld in sym.fields:
                         if fld.is_static:
@@ -756,7 +756,8 @@ class PythonAdapter(BaseLanguageAdapter):
                             m_preserved = m_name == m.name
                             m_reason = "Python constructor `__init__` mapped to idiomatic `new`" if m.name == "__init__" else ""
                             fn_lines, fn_unres = self._emit_rust_function(
-                                m, m_name, type_ctx, indent="    ", is_method=(m.name != "__init__"), owner_type=r_name, ctx=ctx
+                                m, m_name, type_ctx, indent="    ", is_method=(m.name != "__init__"),
+                                owner_type=r_name, ctx=ctx, owner_fields=sym.fields,
                             )
                             lines_out.extend(fn_lines)
                             unresolved.extend(fn_unres)
@@ -835,6 +836,22 @@ class PythonAdapter(BaseLanguageAdapter):
     def _read_symbol_source(self, parsed: ParsedFileAST) -> list[str]:
         return [s.body_source for s in parsed.symbols if s.body_source]
 
+    def _method_mutates_self(self, sym: SymbolRecord) -> bool:
+        try:
+            tree = ast.parse(textwrap.dedent(sym.body_source))
+        except Exception:
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for tgt in targets:
+                    if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                        return True
+                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Attribute):
+                        if isinstance(tgt.value.value, ast.Name) and tgt.value.value.id == "self":
+                            return True
+        return False
+
     def _rust_fn_signature(
         self,
         sym: SymbolRecord,
@@ -844,12 +861,13 @@ class PythonAdapter(BaseLanguageAdapter):
         is_method: bool = False,
         is_trait: bool = False,
         owner_type: str = "",
+        mutates_self: bool = False,
     ) -> str:
         vis = "" if is_trait else ("pub " if sym.visibility == "public" else "")
         async_kw = "async " if sym.is_async else ""
         r_params: list[str] = []
         if is_method:
-            r_params.append("&self")
+            r_params.append("&mut self" if mutates_self else "&self")
         for p in sym.parameters:
             if p.is_variadic:
                 continue
@@ -875,6 +893,7 @@ class PythonAdapter(BaseLanguageAdapter):
         is_method: bool,
         owner_type: str,
         ctx: ModuleGenerationContext,
+        owner_fields: list[FieldSpec] | None = None,
     ) -> tuple[list[str], list[UnresolvedItem]]:
         out: list[str] = []
         unresolved: list[UnresolvedItem] = []
@@ -882,13 +901,16 @@ class PythonAdapter(BaseLanguageAdapter):
             for dline in sym.docstring.splitlines():
                 out.append(f"{indent}/// {dline}")
 
+        mutates_self = self._method_mutates_self(sym) if is_method else False
         sig = self._rust_fn_signature(
-            sym, rust_name, type_ctx, is_method=is_method, owner_type=owner_type
+            sym, rust_name, type_ctx, is_method=is_method, owner_type=owner_type, mutates_self=mutates_self
         )
         out.append(f"{indent}{sig} {{")
 
         # Try deterministic AST body translation
-        translated_body, body_unres = self._translate_py_body(sym, indent + "    ", owner_type, ctx)
+        translated_body, body_unres = self._translate_py_body(
+            sym, indent + "    ", owner_type, ctx, owner_fields=owner_fields
+        )
         out.extend(translated_body)
         unresolved.extend(body_unres)
         out.append(f"{indent}}}")
@@ -900,6 +922,8 @@ class PythonAdapter(BaseLanguageAdapter):
         indent: str,
         owner_type: str,
         ctx: ModuleGenerationContext,
+        *,
+        owner_fields: list[FieldSpec] | None = None,
     ) -> tuple[list[str], list[UnresolvedItem]]:
         unres: list[UnresolvedItem] = []
         if sym.raw_construct_flags:
@@ -958,14 +982,30 @@ class PythonAdapter(BaseLanguageAdapter):
 
         # Special handling for __init__ assigning self.field = value
         if sym.name == "__init__" and owner_type:
-            field_inits: list[str] = []
+            assigned_map: dict[str, str] = {}
+            pre_lines: list[str] = []
+            declared_init: set[str] = {p.name for p in sym.parameters}
             for st in stmts:
-                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Attribute):
-                    attr = st.targets[0].attr
-                    val = self._translate_ast_expr(st.value)
-                    field_inits.append(f"{indent}    {attr}: {val},")
-            if field_inits:
-                return [f"{indent}{owner_type} {{", *field_inits, f"{indent}}}"], unres
+                if (
+                    isinstance(st, (ast.Assign, ast.AnnAssign))
+                    and isinstance((st.targets[0] if isinstance(st, ast.Assign) else st.target), ast.Attribute)
+                ):
+                    tgt = st.targets[0] if isinstance(st, ast.Assign) else st.target
+                    if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self" and st.value is not None:
+                        assigned_map[tgt.attr] = self._translate_ast_expr(st.value)
+                        continue
+                sub_l, _ = self._translate_stmt(st, indent, declared_init)
+                pre_lines.extend(sub_l)
+            active_fields = [f for f in (owner_fields or []) if not f.is_static]
+            if active_fields:
+                field_inits = [
+                    f"{indent}    {sanitize_rust_ident(f.name)[0]}: {assigned_map.get(f.name, 'Default::default()')},"
+                    for f in active_fields
+                ]
+                return [*pre_lines, f"{indent}{owner_type} {{", *field_inits, f"{indent}}}"], unres
+            if assigned_map:
+                field_inits = [f"{indent}    {sanitize_rust_ident(k)[0]}: {v}," for k, v in assigned_map.items()]
+                return [*pre_lines, f"{indent}{owner_type} {{", *field_inits, f"{indent}}}"], unres
 
         out: list[str] = []
         declared_vars: set[str] = {p.name for p in sym.parameters}
@@ -999,13 +1039,28 @@ class PythonAdapter(BaseLanguageAdapter):
                 return [f"{indent}return;"], True
             return [f"{indent}return {self._translate_ast_expr(stmt.value)};"], True
 
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            name = sanitize_rust_ident(stmt.targets[0].id)[0]
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
             expr = self._translate_ast_expr(stmt.value)
-            if name in declared_vars:
-                return [f"{indent}{name} = {expr};"], True
-            declared_vars.add(name)
-            return [f"{indent}let mut {name} = {expr};"], True
+            if isinstance(tgt, ast.Name):
+                name = sanitize_rust_ident(tgt.id)[0]
+                if name in declared_vars:
+                    return [f"{indent}{name} = {expr};"], True
+                declared_vars.add(name)
+                return [f"{indent}let mut {name} = {expr};"], True
+            if isinstance(tgt, ast.Attribute):
+                obj = self._translate_ast_expr(tgt.value)
+                attr = sanitize_rust_ident(tgt.attr)[0]
+                return [f"{indent}{obj}.{attr} = {expr};"], True
+            if isinstance(tgt, ast.Subscript):
+                obj = self._translate_ast_expr(tgt.value)
+                idx = self._translate_ast_expr(tgt.slice)
+                return [f"{indent}{obj}[{idx} as usize] = {expr};"], True
+            if isinstance(tgt, ast.Tuple) and all(isinstance(e, ast.Name) for e in tgt.elts):
+                names = [sanitize_rust_ident(e.id)[0] for e in tgt.elts if isinstance(e, ast.Name)]
+                declared_vars.update(names)
+                lhs = ", ".join(f"mut {n}" for n in names)
+                return [f"{indent}let ({lhs}) = {expr};"], True
 
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = sanitize_rust_ident(stmt.target.id)[0]
@@ -1016,11 +1071,27 @@ class PythonAdapter(BaseLanguageAdapter):
                 return [f"{indent}let mut {name}: {ty} = {expr};"], True
             return [f"{indent}let mut {name}: {ty};"], True
 
-        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-            name = sanitize_rust_ident(stmt.target.id)[0]
+        if isinstance(stmt, ast.AugAssign):
             op = self._binop_str(stmt.op)
             expr = self._translate_ast_expr(stmt.value)
-            return [f"{indent}{name} {op}= {expr};"], True
+            if isinstance(stmt.target, ast.Name):
+                name = sanitize_rust_ident(stmt.target.id)[0]
+                return [f"{indent}{name} {op}= {expr};"], True
+            if isinstance(stmt.target, ast.Attribute):
+                obj = self._translate_ast_expr(stmt.target.value)
+                attr = sanitize_rust_ident(stmt.target.attr)[0]
+                return [f"{indent}{obj}.{attr} {op}= {expr};"], True
+            if isinstance(stmt.target, ast.Subscript):
+                obj = self._translate_ast_expr(stmt.target.value)
+                idx = self._translate_ast_expr(stmt.target.slice)
+                return [f"{indent}{obj}[{idx} as usize] {op}= {expr};"], True
+
+        if isinstance(stmt, ast.Assert):
+            cond = self._translate_ast_expr(stmt.test)
+            if stmt.msg is not None:
+                msg = self._translate_ast_expr(stmt.msg)
+                return [f'{indent}assert!({cond}, "{{}}", {msg});'], True
+            return [f"{indent}assert!({cond});"], True
 
         if isinstance(stmt, ast.Expr):
             if isinstance(stmt.value, ast.Call) and self._call_name(stmt.value.func) == "print":
@@ -1037,9 +1108,19 @@ class PythonAdapter(BaseLanguageAdapter):
                 sub_l, ok = self._translate_stmt(sub, indent + "    ", declared_vars)
                 lines.extend(sub_l)
                 ok_all = ok_all and ok
-            if stmt.orelse:
+            cur_orelse = stmt.orelse
+            while len(cur_orelse) == 1 and isinstance(cur_orelse[0], ast.If):
+                elif_node = cur_orelse[0]
+                e_cond = self._translate_ast_expr(elif_node.test)
+                lines.append(f"{indent}}} else if {e_cond} {{")
+                for sub in elif_node.body:
+                    sub_l, ok = self._translate_stmt(sub, indent + "    ", declared_vars)
+                    lines.extend(sub_l)
+                    ok_all = ok_all and ok
+                cur_orelse = elif_node.orelse
+            if cur_orelse:
                 lines.append(f"{indent}}} else {{")
-                for sub in stmt.orelse:
+                for sub in cur_orelse:
                     sub_l, ok = self._translate_stmt(sub, indent + "    ", declared_vars)
                     lines.extend(sub_l)
                     ok_all = ok_all and ok
@@ -1057,18 +1138,37 @@ class PythonAdapter(BaseLanguageAdapter):
             lines.append(f"{indent}}}")
             return lines, ok_all
 
-        if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
-            var = sanitize_rust_ident(stmt.target.id)[0]
-            declared_vars.add(var)
-            iter_expr = self._translate_for_iter(stmt.iter)
-            lines = [f"{indent}for {var} in {iter_expr} {{"]
-            ok_all = True
-            for sub in stmt.body:
-                sub_l, ok = self._translate_stmt(sub, indent + "    ", declared_vars)
-                lines.extend(sub_l)
-                ok_all = ok_all and ok
-            lines.append(f"{indent}}}")
-            return lines, ok_all
+        if isinstance(stmt, ast.For):
+            if isinstance(stmt.target, ast.Name):
+                var = sanitize_rust_ident(stmt.target.id)[0]
+                declared_vars.add(var)
+                iter_expr = self._translate_for_iter(stmt.iter)
+                lines = [f"{indent}for {var} in {iter_expr} {{"]
+                ok_all = True
+                for sub in stmt.body:
+                    sub_l, ok = self._translate_stmt(sub, indent + "    ", declared_vars)
+                    lines.extend(sub_l)
+                    ok_all = ok_all and ok
+                lines.append(f"{indent}}}")
+                return lines, ok_all
+            if (
+                isinstance(stmt.target, ast.Tuple)
+                and all(isinstance(e, ast.Name) for e in stmt.target.elts)
+                and isinstance(stmt.iter, ast.Call)
+                and self._call_name(stmt.iter.func) == "enumerate"
+                and len(stmt.iter.args) == 1
+            ):
+                vars_n = [sanitize_rust_ident(e.id)[0] for e in stmt.target.elts if isinstance(e, ast.Name)]
+                declared_vars.update(vars_n)
+                target_iter = self._translate_ast_expr(stmt.iter.args[0])
+                lines = [f"{indent}for ({', '.join(vars_n)}) in ({target_iter}).iter().enumerate() {{"]
+                ok_all = True
+                for sub in stmt.body:
+                    sub_l, ok = self._translate_stmt(sub, indent + "    ", declared_vars)
+                    lines.extend(sub_l)
+                    ok_all = ok_all and ok
+                lines.append(f"{indent}}}")
+                return lines, ok_all
 
         if isinstance(stmt, ast.Pass):
             return [f"{indent}// pass"], True
@@ -1170,11 +1270,50 @@ class PythonAdapter(BaseLanguageAdapter):
         if isinstance(expr, ast.Tuple):
             elems = ", ".join(self._translate_ast_expr(e) for e in expr.elts)
             return f"({elems})"
+        if isinstance(expr, ast.JoinedStr):
+            fmt_parts: list[str] = []
+            fmt_args: list[str] = []
+            for val in expr.values:
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    fmt_parts.append(
+                        val.value.replace("{", "{{").replace("}", "}}").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                    )
+                elif isinstance(val, ast.FormattedValue):
+                    fmt_parts.append("{}")
+                    fmt_args.append(self._translate_ast_expr(val.value))
+            fmt_s = "".join(fmt_parts)
+            if fmt_args:
+                return f'format!("{fmt_s}", {", ".join(fmt_args)})'
+            return f'"{fmt_s}".to_string()'
+        if isinstance(expr, ast.IfExp):
+            cond = self._translate_ast_expr(expr.test)
+            t_br = self._translate_ast_expr(expr.body)
+            f_br = self._translate_ast_expr(expr.orelse)
+            return f"if {cond} {{ {t_br} }} else {{ {f_br} }}"
+        if isinstance(expr, ast.ListComp) and len(expr.generators) == 1 and isinstance(expr.generators[0].target, ast.Name):
+            gen = expr.generators[0]
+            var = sanitize_rust_ident(gen.target.id)[0]
+            src_it = self._translate_for_iter(gen.iter)
+            chain = f"({src_it}).into_iter()"
+            for cond in gen.ifs:
+                chain += f".filter(|&{var}| {self._translate_ast_expr(cond)})"
+            chain += f".map(|{var}| {self._translate_ast_expr(expr.elt)}).collect::<Vec<_>>()"
+            return chain
         if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "append" and len(expr.args) == 1:
+                recv = self._translate_ast_expr(expr.func.value)
+                arg = self._translate_ast_expr(expr.args[0])
+                return f"{recv}.push({arg})"
             fn = self._translate_ast_expr(expr.func)
             args = ", ".join(self._translate_ast_expr(a) for a in expr.args)
             if fn == "len" and len(expr.args) == 1:
                 return f"({args}).len() as i64"
+            if fn == "abs" and len(expr.args) == 1:
+                return f"({args}).abs()"
+            if fn == "str" and len(expr.args) == 1:
+                return f'format!("{{}}", {args})'
+            if fn == "sum" and len(expr.args) == 1:
+                return f"({args}).iter().sum::<i64>()"
             return f"{fn}({args})"
         if isinstance(expr, ast.Attribute):
             return f"{self._translate_ast_expr(expr.value)}.{expr.attr}"

@@ -11,6 +11,7 @@ from just_rust_it.adapters.base import (
     TypeMappingContext,
     sanitize_rust_ident,
 )
+from just_rust_it.adapters.c_family_body import CFamilyBodyTranslator
 from just_rust_it.adapters.lexer import (
     Token,
     extract_calls_from_tokens,
@@ -788,70 +789,6 @@ class CAdapter(BaseLanguageAdapter):
     def _translate_c_body(
         self, sym: SymbolRecord, ctx: ModuleGenerationContext
     ) -> tuple[list[str], list[UnresolvedItem]]:
-        if not sym.body_source:
-            return ["    // Header prototype declaration"], []
-        # Extract inside outermost { ... }
-        start = sym.body_source.find("{")
-        end = sym.body_source.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            return ["    // Empty body"], []
-        inner = sym.body_source[start + 1 : end].strip()
-        if not inner:
-            return [], []
-
-        if sym.raw_construct_flags:
-            reason = f"C constructs requiring manual safety/ownership porting: {', '.join(sym.raw_construct_flags)}"
-            return [
-                f"    /* UNRESOLVED: {reason} */",
-                f'    todo!("UNRESOLVED C function {sym.name} at {sym.file_path}:{sym.start_line}")',
-            ], [
-                UnresolvedItem(
-                    item_id=f"{sym.symbol_id}::c_body",
-                    file_path=sym.file_record.rel_path if hasattr(sym, "file_record") else sym.file_path,
-                    symbol_id=sym.symbol_id,
-                    category="c_unsafe_or_pointer",
-                    severity="high",
-                    source_construct=sym.signature,
-                    reason=reason,
-                    suggested_strategy="Convert pointer/memory operations to safe Rust references, slices, or Vec/Box",
-                    rust_location=f"{ctx.rust_path}::{sym.name}",
-                    line_number=sym.start_line,
-                )
-            ]
-
-        # Translate simple deterministic C statements (return expr;, local typed vars, if/else)
-        out: list[str] = []
-        raw_stmts = [s.strip() for s in inner.split(";") if s.strip()]
-        for st in raw_stmts:
-            if sym.name == "main" and re.match(r"^return\s+0$", st):
-                continue
-            ret_m = re.match(r"^return\s+(.+)$", st)
-            if ret_m:
-                out.append(f"    return {ret_m.group(1).strip()};")
-                continue
-            var_m = re.match(r"^(?:const\s+)?(int|double|float|long|bool|size_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", st)
-            if var_m:
-                rty = self.map_type(var_m.group(1), TypeMappingContext()).rust_type
-                out.append(f"    let mut {var_m.group(2)}: {rty} = {var_m.group(3).strip()};")
-                continue
-            # Fallback if complex control flow or unsupported statement
-            if any(k in st for k in ("if ", "for ", "while ", "switch ", "printf(", "{", "}")):
-                return [
-                    f"    /* UNRESOLVED C control flow in `{sym.name}`: translate statements carefully */",
-                    f'    todo!("UNRESOLVED C function {sym.name} at {sym.file_path}:{sym.start_line}")',
-                ], [
-                    UnresolvedItem(
-                        item_id=f"{sym.symbol_id}::c_stmts",
-                        file_path=sym.file_path,
-                        symbol_id=sym.symbol_id,
-                        category="c_statement_lowering",
-                        severity="medium",
-                        source_construct=sym.signature,
-                        reason="Complex C control flow or stdlib call requires guided Rust translation",
-                        suggested_strategy="Port loop/branch/printf statements preserving exact behavior",
-                        rust_location=f"{ctx.rust_path}::{sym.name}",
-                        line_number=sym.start_line,
-                    )
-                ]
-            out.append(f"    {st};")
-        return out, []
+        translator = CFamilyBodyTranslator("c", self.map_type, TypeMappingContext())
+        res = translator.translate(sym, ctx, indent="    ")
+        return res.lines, res.unresolved

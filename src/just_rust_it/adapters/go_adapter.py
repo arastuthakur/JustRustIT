@@ -11,6 +11,7 @@ from just_rust_it.adapters.base import (
     TypeMappingContext,
     sanitize_rust_ident,
 )
+from just_rust_it.adapters.c_family_body import CFamilyBodyTranslator
 from just_rust_it.adapters.lexer import (
     Token,
     extract_calls_from_tokens,
@@ -136,12 +137,15 @@ class GoAdapter(BaseLanguageAdapter):
             if tok.kind == "IDENT" and tok.value == "func":
                 j = i + 1
                 receiver_type = ""
+                receiver_name = ""
                 if j < n and tokens[j].value == "(":
                     cp_r = find_matching_delim(tokens, j, "(", ")")
                     if cp_r != -1:
                         r_toks = tokens[j + 1 : cp_r]
                         if r_toks:
                             receiver_type = r_toks[-1].value.lstrip("*")
+                            if len(r_toks) >= 2 and r_toks[0].kind == "IDENT":
+                                receiver_name = r_toks[0].value
                         j = cp_r + 1
                 if j < n and tokens[j].kind == "IDENT":
                     fname = tokens[j].value
@@ -160,6 +164,7 @@ class GoAdapter(BaseLanguageAdapter):
                                         fname, receiver_type, tokens[j + 1 : cp_p], ret_str,
                                         tokens[brace_idx + 1 : cb], tok.line, tokens[cb].line,
                                         package_name, rel_path, content, parsed,
+                                        receiver_name=receiver_name,
                                     )
                                     i = cb + 1
                                     continue
@@ -299,6 +304,8 @@ class GoAdapter(BaseLanguageAdapter):
         rel_path: str,
         content: str,
         parsed: ParsedFileAST,
+        *,
+        receiver_name: str = "",
     ) -> None:
         kind = "method" if receiver_type else "function"
         qname = f"{receiver_type}.{name}" if receiver_type else name
@@ -326,6 +333,7 @@ class GoAdapter(BaseLanguageAdapter):
             signature=f"func {name}({join_tokens(param_tokens)}) {ret_str}".strip(),
             parameters=params,
             return_type=ret_str,
+            modifiers=[f"recv:{receiver_name}"] if receiver_name else [],
             body_source=iter_lines_slice(content, start_line, end_line),
             calls=calls,
             is_entry_point=(name == "main" and package_name == "main" and not receiver_type),
@@ -471,6 +479,7 @@ class GoAdapter(BaseLanguageAdapter):
         if any(i.target_file for i in parsed.imports):
             lines.append("")
 
+        translator = CFamilyBodyTranslator("go", self.map_type, type_ctx)
         for sym in parsed.symbols:
             if sym.kind == "method":
                 continue
@@ -487,7 +496,7 @@ class GoAdapter(BaseLanguageAdapter):
                     lines.append(f"    fn {mn}(&self);")
                 lines.append("}")
             elif sym.kind == "struct":
-                lines.append("#[derive(Debug, Clone)]")
+                lines.append("#[derive(Debug, Clone, Default)]")
                 lines.append(f"{vis}struct {r_name} {{")
                 for fld in sym.fields:
                     fn_i = sanitize_rust_ident(fld.name)[0]
@@ -501,36 +510,31 @@ class GoAdapter(BaseLanguageAdapter):
                     lines.append(f"impl {r_name} {{")
                     for m in s_methods:
                         mn = sanitize_rust_ident(m.name)[0]
-                        ps = ["&mut self"] + [
+                        recv_name = next((mod[5:] for mod in m.modifiers if mod.startswith("recv:")), "")
+                        body_res = translator.translate(
+                            m, ctx, indent="        ", owner_type=r_name, owner_fields=sym.fields, receiver_name=recv_name
+                        )
+                        self_p = "&mut self" if body_res.mutates_self else "&self"
+                        ps = [self_p] + [
                             f"{sanitize_rust_ident(p.name)[0]}: {self.map_type(p.type_annotation, type_ctx).rust_type}"
                             for p in m.parameters
                         ]
                         rt = self.map_type(m.return_type, type_ctx).rust_type
                         rp = "" if rt == "()" else f" -> {rt}"
                         lines.append(f"    pub fn {mn}({', '.join(ps)}){rp} {{")
-                        lines.append(f"        /* UNRESOLVED Go method `{m.qualified_name}` */")
-                        lines.append(f'        todo!("UNRESOLVED Go method {m.qualified_name}")')
+                        lines.extend(body_res.lines)
                         lines.append("    }")
-                        is_partial = True
-                        unresolved.append(UnresolvedItem(
-                            item_id=f"{m.symbol_id}::go_method",
-                            file_path=parsed.file_record.rel_path,
-                            symbol_id=m.symbol_id,
-                            category="go_method_body",
-                            severity="medium",
-                            source_construct=m.signature,
-                            reason="Go method body requires Result/goroutine/ownership porting",
-                            suggested_strategy="Port body preserving (T, error) -> Result<T, String> semantics",
-                            rust_location=f"{ctx.rust_path}::{r_name}::{mn}",
-                            line_number=m.start_line,
-                        ))
+                        if body_res.unresolved:
+                            is_partial = True
+                            unresolved.extend(body_res.unresolved)
                         mappings.append(SymbolMapping(
                             source_symbol_id=m.symbol_id, source_name=m.name,
                             source_qualified_name=m.qualified_name, source_file=parsed.file_record.rel_path,
                             source_kind="method", rust_name=mn,
                             rust_qualified_name=f"{ctx.module_path}::{r_name}::{mn}",
                             rust_file=ctx.rust_path, rust_kind="method",
-                            preserved_name=(mn == m.name), strategy="unresolved",
+                            preserved_name=(mn == m.name),
+                            strategy="unresolved" if body_res.unresolved else "direct",
                         ))
                     lines.append("}")
             elif sym.kind == "function":
@@ -541,29 +545,11 @@ class GoAdapter(BaseLanguageAdapter):
                 rt = self.map_type(sym.return_type, type_ctx).rust_type
                 rp = "" if (rt == "()" or sym.name == "main") else f" -> {rt}"
                 lines.append(f"{vis}fn {r_name}({', '.join(ps)}){rp} {{")
-                # Simple single-return body translation
-                start_b = sym.body_source.find("{")
-                end_b = sym.body_source.rfind("}")
-                inner = sym.body_source[start_b + 1 : end_b].strip() if start_b != -1 and end_b > start_b else ""
-                m_ret = re.fullmatch(r"return\s+([^;\n]+)", inner)
-                if m_ret and not sym.raw_construct_flags:
-                    lines.append(f"    return {m_ret.group(1).strip()};")
-                else:
-                    lines.append(f"    /* UNRESOLVED Go function `{sym.name}` */")
-                    lines.append(f'    todo!("UNRESOLVED Go function {sym.name} at {sym.file_path}:{sym.start_line}")')
+                body_res = translator.translate(sym, ctx, indent="    ")
+                lines.extend(body_res.lines)
+                if body_res.unresolved:
                     is_partial = True
-                    unresolved.append(UnresolvedItem(
-                        item_id=f"{sym.symbol_id}::go_fn",
-                        file_path=parsed.file_record.rel_path,
-                        symbol_id=sym.symbol_id,
-                        category="go_function_body",
-                        severity="medium",
-                        source_construct=sym.signature,
-                        reason="Go function body requires idiomatic Rust porting",
-                        suggested_strategy="Translate Go statements, error returns, and defer/goroutines to Rust",
-                        rust_location=f"{ctx.rust_path}::{r_name}",
-                        line_number=sym.start_line,
-                    ))
+                    unresolved.extend(body_res.unresolved)
                 lines.append("}")
 
             mappings.append(SymbolMapping(

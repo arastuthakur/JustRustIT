@@ -11,6 +11,7 @@ from just_rust_it.adapters.base import (
     sanitize_rust_ident,
 )
 from just_rust_it.adapters.c_adapter import CAdapter, C_KEYWORDS
+from just_rust_it.adapters.c_family_body import CFamilyBodyTranslator
 from just_rust_it.adapters.lexer import (
     Token,
     extract_calls_from_tokens,
@@ -407,12 +408,13 @@ class CppAdapter(CAdapter):
         if any(i.target_file for i in parsed.imports):
             lines.append("")
 
+        translator = CFamilyBodyTranslator("cpp", self.map_type, type_ctx)
         for sym in parsed.symbols:
             if sym.kind == "method":
                 continue
             r_name, preserved, reason = sanitize_rust_ident(sym.name, preserve=ctx.preserve_names)
             if sym.kind == "class":
-                lines.append("#[derive(Debug, Clone)]")
+                lines.append("#[derive(Debug, Clone, Default)]")
                 lines.append(f"pub struct {r_name} {{")
                 for fld in sym.fields:
                     fn_i, _, _ = sanitize_rust_ident(fld.name)
@@ -428,29 +430,27 @@ class CppAdapter(CAdapter):
                         is_ctor = m.name == sym.name
                         m_name = "new" if is_ctor else sanitize_rust_ident(m.name)[0]
                         m_vis = "pub " if m.visibility == "public" else ""
-                        params_s = ([] if is_ctor else ["&mut self"]) + [
+                        body_res = translator.translate(
+                            m,
+                            ctx,
+                            indent="        ",
+                            is_constructor=is_ctor,
+                            owner_type=r_name,
+                            owner_fields=sym.fields,
+                        )
+                        self_param = [] if is_ctor else (["&mut self"] if body_res.mutates_self else ["&self"])
+                        params_s = self_param + [
                             f"{sanitize_rust_ident(p.name)[0]}: {self.map_type(p.type_annotation, type_ctx).rust_type}"
                             for p in m.parameters if not p.is_variadic
                         ]
                         ret_t = r_name if is_ctor else self.map_type(m.return_type, type_ctx).rust_type
                         ret_part = "" if ret_t == "()" else f" -> {ret_t}"
                         lines.append(f"    {m_vis}fn {m_name}({', '.join(params_s)}){ret_part} {{")
-                        lines.append(f"        /* UNRESOLVED C++ method `{m.qualified_name}` */")
-                        lines.append(f'        todo!("UNRESOLVED C++ method {m.qualified_name}")')
+                        lines.extend(body_res.lines)
                         lines.append("    }")
-                        is_partial = True
-                        unresolved.append(UnresolvedItem(
-                            item_id=f"{m.symbol_id}::cpp_method",
-                            file_path=parsed.file_record.rel_path,
-                            symbol_id=m.symbol_id,
-                            category="cpp_method_body",
-                            severity="medium",
-                            source_construct=m.signature,
-                            reason="C++ method body requires RAII/ownership-aware porting",
-                            suggested_strategy="Port method body using Rust borrowing and Result semantics",
-                            rust_location=f"{ctx.rust_path}::{r_name}::{m_name}",
-                            line_number=m.start_line,
-                        ))
+                        if body_res.unresolved:
+                            is_partial = True
+                            unresolved.extend(body_res.unresolved)
                         mappings.append(SymbolMapping(
                             source_symbol_id=m.symbol_id, source_name=m.name,
                             source_qualified_name=m.qualified_name, source_file=parsed.file_record.rel_path,
@@ -459,7 +459,7 @@ class CppAdapter(CAdapter):
                             rust_file=ctx.rust_path, rust_kind="method",
                             preserved_name=(m_name == m.name),
                             rename_reason="C++ constructor mapped to `new`" if is_ctor else "",
-                            strategy="unresolved",
+                            strategy="unresolved" if body_res.unresolved else "direct",
                         ))
                     lines.append("}")
                 mappings.append(SymbolMapping(

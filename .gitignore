@@ -25,3 +25,7 @@ migration_output/
 Thumbs.db
 .vscode/
 .idea/
+
+# Secrets / Environment
+.env
+.env.*

@@ -11,6 +11,7 @@ from just_rust_it.adapters.base import (
     TypeMappingContext,
     sanitize_rust_ident,
 )
+from just_rust_it.adapters.c_family_body import CFamilyBodyTranslator
 from just_rust_it.adapters.lexer import (
     Token,
     extract_calls_from_tokens,
@@ -426,6 +427,7 @@ class JavaAdapter(BaseLanguageAdapter):
         if any(i.target_file for i in parsed.imports):
             lines.append("")
 
+        translator = CFamilyBodyTranslator("java", self.map_type, type_ctx)
         for sym in parsed.symbols:
             if sym.kind == "method":
                 continue
@@ -449,7 +451,7 @@ class JavaAdapter(BaseLanguageAdapter):
                     lines.append(f"    fn {mn}({', '.join(ps)}){rp};")
                 lines.append("}")
             else:
-                lines.append("#[derive(Debug, Clone)]")
+                lines.append("#[derive(Debug, Clone, Default)]")
                 lines.append(f"pub struct {r_name} {{")
                 for fld in sym.fields:
                     if fld.is_static:
@@ -467,29 +469,27 @@ class JavaAdapter(BaseLanguageAdapter):
                         is_ctor = m.name == sym.name
                         is_static = "static" in m.modifiers
                         mn = "new" if is_ctor else sanitize_rust_ident(m.name)[0]
-                        ps = ([] if (is_ctor or is_static) else ["&self"]) + [
+                        body_res = translator.translate(
+                            m,
+                            ctx,
+                            indent="        ",
+                            is_constructor=is_ctor,
+                            owner_type=r_name,
+                            owner_fields=sym.fields,
+                        )
+                        self_param = [] if (is_ctor or is_static) else (["&mut self"] if body_res.mutates_self else ["&self"])
+                        ps = self_param + [
                             f"{sanitize_rust_ident(p.name)[0]}: {self.map_type(p.type_annotation, type_ctx).rust_type}"
                             for p in m.parameters
                         ]
                         rt = r_name if is_ctor else self.map_type(m.return_type, type_ctx).rust_type
                         rp = "" if rt == "()" else f" -> {rt}"
                         lines.append(f"    pub fn {mn}({', '.join(ps)}){rp} {{")
-                        lines.append(f"        /* UNRESOLVED Java method `{m.qualified_name}` */")
-                        lines.append(f'        todo!("UNRESOLVED Java method {m.qualified_name}")')
+                        lines.extend(body_res.lines)
                         lines.append("    }")
-                        is_partial = True
-                        unresolved.append(UnresolvedItem(
-                            item_id=f"{m.symbol_id}::java_method",
-                            file_path=parsed.file_record.rel_path,
-                            symbol_id=m.symbol_id,
-                            category="java_method_body",
-                            severity="medium",
-                            source_construct=m.signature,
-                            reason="Java method body requires ownership/Result exception porting",
-                            suggested_strategy="Translate method body and checked exceptions into Result<T, E>",
-                            rust_location=f"{ctx.rust_path}::{r_name}::{mn}",
-                            line_number=m.start_line,
-                        ))
+                        if body_res.unresolved:
+                            is_partial = True
+                            unresolved.extend(body_res.unresolved)
                         mappings.append(SymbolMapping(
                             source_symbol_id=m.symbol_id, source_name=m.name,
                             source_qualified_name=m.qualified_name, source_file=parsed.file_record.rel_path,
@@ -498,7 +498,7 @@ class JavaAdapter(BaseLanguageAdapter):
                             rust_file=ctx.rust_path, rust_kind="method",
                             preserved_name=(mn == m.name),
                             rename_reason="Java constructor mapped to `new`" if is_ctor else "",
-                            strategy="unresolved",
+                            strategy="unresolved" if body_res.unresolved else "direct",
                         ))
                     lines.append("}")
             mappings.append(SymbolMapping(

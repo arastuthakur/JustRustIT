@@ -253,6 +253,110 @@ def register_adapter():
                 self.assertTrue(res.validation.cargo_test_passed, f"{name} cargo test failed: {res.validation.cargo_test_output}")
                 self.assertTrue(res.validation.static_checks_passed, f"{name} static checks failed: {res.validation.errors}")
 
+    def test_v110_deeper_body_translation_zero_todos_and_cargo_pass(self) -> None:
+        from just_rust_it.config import MigrationConfig
+        from just_rust_it.pipeline import MigrationPipeline
+        from just_rust_it.validator import find_rust_tool
+
+        if find_rust_tool("cargo") is None:
+            self.skipTest("cargo not installed")
+
+        fixtures = {
+            "py_deep": {
+                "counter.py": (
+                    "class Counter:\n"
+                    "    value: int\n"
+                    "    def __init__(self, start: int) -> None:\n"
+                    "        self.value = start\n"
+                    "    def bump(self, step: int) -> int:\n"
+                    "        self.value += step\n"
+                    "        return self.value\n\n"
+                    "def classify(n: int) -> str:\n"
+                    "    if n < 0:\n"
+                    "        return \"neg\"\n"
+                    "    elif n == 0:\n"
+                    "        return \"zero\"\n"
+                    "    else:\n"
+                    "        return f\"pos:{n}\"\n\n"
+                    "def squares(limit: int) -> list[int]:\n"
+                    "    return [i * i for i in range(limit) if i % 2 == 0]\n"
+                ),
+            },
+            "c_deep": {
+                "math_loop.c": (
+                    "int sum_to(int n) {\n"
+                    "    int total = 0;\n"
+                    "    for (int i = 0; i < n; i++) {\n"
+                    "        total += i;\n"
+                    "    }\n"
+                    "    return total;\n"
+                    "}\n"
+                    "int classify(int x) {\n"
+                    "    switch (x) {\n"
+                    "        case 0: return 10;\n"
+                    "        default: return 20;\n"
+                    "    }\n"
+                    "}\n"
+                ),
+            },
+            "cpp_deep": {
+                "particle.hpp": (
+                    "class Particle {\n"
+                    "public:\n"
+                    "    double mass;\n"
+                    "    Particle(double m) { this->mass = m; }\n"
+                    "    void add_mass(double dm) { this->mass += dm; }\n"
+                    "    double get_mass() { return this->mass; }\n"
+                    "};\n"
+                ),
+            },
+            "java_deep": {
+                "Greeter.java": (
+                    "public class Greeter {\n"
+                    "    private String prefix;\n"
+                    "    public Greeter(String prefix) { this.prefix = prefix; }\n"
+                    "    public String greet(String name) { return prefix + name; }\n"
+                    "    public static void main(String[] args) {\n"
+                    "        System.out.println(\"hello\");\n"
+                    "    }\n"
+                    "}\n"
+                ),
+            },
+            "go_deep": {
+                "worker.go": (
+                    "package main\n"
+                    "type Acc struct { Total int }\n"
+                    "func (a *Acc) Add(v int) int {\n"
+                    "    a.Total += v\n"
+                    "    return a.Total\n"
+                    "}\n"
+                    "func SafeDiv(a int, b int) (int, error) {\n"
+                    "    if b == 0 {\n"
+                    "        return 0, \"divide by zero\"\n"
+                    "    }\n"
+                    "    return a / b, nil\n"
+                    "}\n"
+                    "func main() {}\n"
+                ),
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name, files in fixtures.items():
+                src = base / name
+                out = base / f"{name}_out"
+                for rel, body in files.items():
+                    fp = src / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(body, encoding="utf-8")
+                res = MigrationPipeline(MigrationConfig(source_dir=src, output_dir=out, quiet=True)).run_all()
+                v = res.validation
+                self.assertIsNotNone(v)
+                self.assertEqual(v.unresolved_count, 0, f"{name} still had unresolved items")
+                self.assertEqual(v.honest_status, "passed", f"{name} status={v.honest_status}, err={v.cargo_check_output}")
+                self.assertTrue(v.cargo_check_passed, f"{name} cargo check failed: {v.cargo_check_output}")
+                self.assertTrue(v.cargo_test_passed, f"{name} cargo test failed: {v.cargo_test_output}")
+
 
 if __name__ == "__main__":
     unittest.main()
